@@ -1,5 +1,7 @@
 # Sidebar File Viewer (Experimental)
 
+[English](README.md) · [简体中文](README.zh-CN.md)
+
 Optional, opt-in Orca v2 plugin that patches Orca's renderer bundles so editor files and diffs open inside the **right sidebar** instead of creating a center split.
 
 > **Experimental & opt-in:** This plugin is **disabled by default** (`enabled: false`). Installing or activating it does **not** modify any Orca files until you explicitly enable the setting or run the apply command.

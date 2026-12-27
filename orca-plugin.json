@@ -5,7 +5,7 @@
   "id": "visor-lateral",
   "publisher": "gomez5757",
   "name": "Sidebar File Viewer (Experimental)",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Optional experimental patch that opens editor files and diffs inside Orca's right sidebar instead of creating a center split.",
   "license": "MIT",
   "repository": "https://github.com/gomez5757/orca-plugin-visor-lateral",

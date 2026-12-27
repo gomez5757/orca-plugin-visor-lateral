@@ -76,6 +76,21 @@ function formatPatcherError(t, code, detail = '') {
   }
 }
 
+const STATE_CODE_KEYS = {
+  patched: 'stateCodePatched',
+  partial: 'stateCodePartial',
+  'unpatched-compatible': 'stateCodeUnpatchedCompatible',
+  unpatched: 'stateCodeUnpatched',
+  'missing-assets': 'stateCodeMissingAssets',
+  already_integrated: 'stateCodeAlreadyIntegrated',
+  incompatible: 'stateCodeIncompatible',
+}
+
+function formatStatusState(t, state) {
+  const key = STATE_CODE_KEYS[state]
+  return key ? t(key) : String(state ?? '')
+}
+
 function formatStatusDetail(t, status) {
   switch (status.state) {
     case 'patched':
@@ -257,7 +272,7 @@ export default async function activate(orca) {
     const status = inspectStatus()
     const detail = formatStatusDetail(t, status)
     const lines = [
-      t('statusState', { state: status.state }),
+      t('statusState', { state: formatStatusState(t, status.state) }),
       detail,
       t('statusAssets', { assetsDir: status.assetsDir }),
       t('statusBackups', {
