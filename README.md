@@ -42,6 +42,7 @@ Set `ORCA_ASSETS_DIR` to target a custom renderer assets folder or `ORCA_USER_DA
 | Control | Description |
 | :--- | :--- |
 | Setting `enabled` (`false` by default) | Turn on to back up and apply the patch; turn off to restore originals. |
+| Setting `language` (`auto` by default) | Output and notification language. Supports: `auto`, `en`, `zh-CN`, `es`, `ja`, `ko`, `pt-BR`, `de`, `fr`, `ru`. |
 | `Sidebar File Viewer: Apply patch` | Manually backs up and applies the patch. |
 | `Sidebar File Viewer: Revert to original` | Restores the verified original bundles from backup. |
 | `Sidebar File Viewer: Check status` | Reports compatibility, patch state, asset path, and backup status. |

@@ -5,7 +5,7 @@
   "id": "visor-lateral",
   "publisher": "gomez5757",
   "name": "Sidebar File Viewer (Experimental)",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Optional experimental patch that opens editor files and diffs inside Orca's right sidebar instead of creating a center split.",
   "license": "MIT",
   "repository": "https://github.com/gomez5757/orca-plugin-visor-lateral",
@@ -36,6 +36,25 @@
         "description": "Disabled by default. When turned on, creates SHA-256 verified backups of matching Orca renderer bundles and applies the experimental patch so files and diffs open inside the right sidebar. Turning it off restores the original files.",
         "type": "boolean",
         "default": false
+      },
+      {
+        "key": "language",
+        "title": "Language",
+        "description": "Language for plugin status output and notifications. Use auto to follow the system locale. Supported: auto, en, zh-CN, es, ja, ko, pt-BR, de, fr, ru.",
+        "type": "string",
+        "default": "auto",
+        "enum": [
+          "auto",
+          "en",
+          "zh-CN",
+          "es",
+          "ja",
+          "ko",
+          "pt-BR",
+          "de",
+          "fr",
+          "ru"
+        ]
       }
     ]
   },
