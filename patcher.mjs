@@ -1,5 +1,7 @@
 // Experimental patcher that reroutes editor/diff file opens into Orca's right sidebar.
-// Detects renderer bundle filenames dynamically, requires exact single-occurrence matches,
+// Detects renderer bundle filenames and minified bindings dynamically across builds
+// (including <1.4.320 Rollup and 1.4.320+ Rolldown), detects native sidebar file viewer
+// integrations (`already_integrated`), requires exact single-occurrence matches,
 // verifies SHA-256 backups before writing, and writes files atomically.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -22,78 +24,90 @@ const CLIENT_FILE_RE = /^client-[A-Za-z0-9_-]+\.js$/
 const SIDEBAR_FILE_RE = /^RightSidebar-[A-Za-z0-9_-]+\.js$/
 const EDITOR_FILE_RE = /^EditorPanel-[A-Za-z0-9_-]+\.js$/
 
-const CLIENT_TARGETS = [
-  {
-    label: 'client:wJ',
-    target: 'function wJ(e,t,n,r,i,a,o,s=`focus`,c){',
-    replacement:
-      'function wJ(e,t,n,r,i,a,o,s=`focus`,c){' +
-      MARKER +
-      'if(i===`editor`||i===`diff`){' +
-      'if(s!==`none`){' +
-      'try{' +
-      'globalThis.__orcaSidebarFileView=globalThis.__orcaSidebarFileView||{};' +
-      'globalThis.__orcaSidebarFileView[n]=`file`;' +
-      'globalThis.dispatchEvent(new CustomEvent(`orca-sidebar-file-open`,{detail:{worktreeId:n,fileId:t}}))' +
-      '}catch{}' +
-      'e.setRightSidebarOpen?.(!0);' +
-      'e.setRightSidebarTab?.(`explorer`)' +
-      '}' +
-      'return t}',
-  },
-  {
-    label: 'client:Wer',
-    target: 'h=i&&aPn(e,o,i,m,t.mode);if(h?.kind===`refused`)return r.refused=!0,e;',
-    replacement:
-      'h=(Jwt(t.mode)===`editor`||Jwt(t.mode)===`diff`)?null:i&&aPn(e,o,i,m,t.mode);if(h?.kind===`refused`)return r.refused=!0,e;',
-  },
-  {
-    label: 'client:vJ',
-    target:
-      'function vJ(e,t,n){return{...DH(e,t)?{activeFileId:n,activeTabType:`editor`}:{},activeFileIdByWorktree:{...e.activeFileIdByWorktree,[t]:n},activeTabTypeByWorktree:{...e.activeTabTypeByWorktree,[t]:`editor`}}}',
-    replacement:
-      'function vJ(e,t,n){return{...DH(e,t)?{activeFileId:n}:{},activeFileIdByWorktree:{...e.activeFileIdByWorktree,[t]:n}}}',
-  },
+const NATIVE_ASSET_FILE_RE = /SidebarFileViewer|sidebar-file-view/i
+const NATIVE_SOURCE_PATTERNS = [
+  { label: 'SidebarFileViewer', re: /\bSidebarFileViewer\b/ },
+  { label: 'sidebar-file-view', re: /sidebar-file-view/ },
+  { label: 'showFile', re: /\bshowFile\b/ },
 ]
 
-const SIDEBAR_TARGET =
+// Matches open-tab helper in both <1.4.320 (wJ) and 1.4.320+ (oJ).
+const CLIENT_OPEN_TAB_RE =
+  /function ([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)=[`'"]focus[`'"],([A-Za-z0-9_$]+)\)\{/g
+
+// Matches placement guard in both <1.4.320 (Wer/aPn) and 1.4.320+ (yEn).
+const CLIENT_PLACEMENT_RE =
+  /([A-Za-z0-9_$]+)=([A-Za-z0-9_$]+)&&([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),\2,([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\.mode\);if\(\1\?\.kind===[`'"]refused[`'"]\)return ([A-Za-z0-9_$]+)\.refused=!0,\4;/g
+
+// Matches content-type normalizer in both <1.4.320 (Jwt) and 1.4.320+ (LSt).
+const CLIENT_MODE_NORMALIZER_RE =
+  /function ([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\)\{return \2===[`'"]conflict-review[`'"]\|\|\2===[`'"]check-details[`'"]\|\|\2===[`'"]git-graph[`'"]\|\|\2===[`'"]pull-request[`'"]\|\|\2===[`'"]diff[`'"]\?\2:[`'"]editor[`'"]\}/g
+
+// Matches active-file setter helper in both <1.4.320 (vJ/DH) and 1.4.320+ (tJ/HH).
+const CLIENT_ACTIVATE_FILE_RE =
+  /function ([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\)\{return\{\.\.\.([A-Za-z0-9_$]+)\(\2,\3\)\?\{activeFileId:\4,activeTabType:[`'"]editor[`'"]\}:\{\},activeFileIdByWorktree:\{\.\.\.\2\.activeFileIdByWorktree,\[\3\]:\4\},activeTabTypeByWorktree:\{\.\.\.\2\.activeTabTypeByWorktree,\[\3\]:[`'"]editor[`'"]\}\}\}/g
+
+// Matches RightSidebar explorer wrapper header in both Rollup ((0,H.c)/(0,U.useState))
+// and Rolldown (U.c/W.useState) builds.
+const SIDEBAR_EXPLORER_HEADER_RE =
+  /function ([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\)\{let [A-Za-z0-9_$]+=(?:\(0,)?[A-Za-z0-9_$]+\.c\)?\(\d+\),\{fallback:[A-Za-z0-9_$]+,recoveryEnabled:[A-Za-z0-9_$]+\}=\2,([A-Za-z0-9_$]+)=([A-Za-z0-9_$]+)\([`'"]activeWorktreeId[`'"],[A-Za-z0-9_$]+\),\[[A-Za-z0-9_$]+,[A-Za-z0-9_$]+\]=(?:\(0,)?([A-Za-z0-9_$]+)\.useState\)?\(!1\)/g
+
+// Exact legacy <1.4.320 RightSidebar fallback signature for store binding lookup.
+const LEGACY_SIDEBAR_STORE_TARGET =
   'function ht(e){let t=(0,H.c)(6),{fallback:r,recoveryEnabled:i}=e,a=n(`activeWorktreeId`,gt),[o,s]=(0,U.useState)(!1),c;t[0]===Symbol.for(`react.memo_cache_sentinel`)?(c=()=>s(!0),t[0]=c):c=t[0];let l=c,u;return t[1]!==r||t[2]!==a||t[3]!==o||t[4]!==i?(u=a||o?(0,W.jsx)(j.WithFallback,{onMount:l,fallback:r,recoveryEnabled:i&&a}):(0,W.jsx)(z,{}),t[1]=r,t[2]=a,t[3]=o,t[4]=i,t[5]=u):u=t[5],u}'
 
-function buildSidebarReplacement(editorPanelFile) {
+const SIDEBAR_STORE_CALL_RE = /toggleRightSidebar,[A-Za-z0-9_$]+=([A-Za-z0-9_$]+)\(/g
+const SIDEBAR_STORE_METHOD_RE = /\b([A-Za-z0-9_$]+)\.(?:getState|setState)\(/g
+
+function buildSidebarReplacement({
+  fnName,
+  propName,
+  selectorHook,
+  reactId,
+  jsxId,
+  storeId,
+  origFnSource,
+  editorPanelFile,
+}) {
+  const renamedOrig = origFnSource.replace(
+    new RegExp(`^function ${escapeRegExp(fnName)}\\(`),
+    'function _OrigExplorer(',
+  )
+
   return [
     MARKER,
-    `var _SideEd=U.lazy(()=>import(\`./${editorPanelFile}\`));`,
+    `var _SideEd=${reactId}.lazy(()=>import(\`./${editorPanelFile}\`));`,
     'var _SideSp=new Set([`git-graph`,`pull-request`,`check-details`,`conflict-review`]);',
     'function _fileBase(f){let s=(f?.relativePath||f?.filePath||f?.id||`File`).replace(/\\\\/g,`/`);let p=s.split(`/`);return p[p.length-1]||s}',
-    'function _OrigHt(e){let t=(0,H.c)(6),{fallback:r,recoveryEnabled:i}=e,a=n(`activeWorktreeId`,gt),[o,s]=(0,U.useState)(!1),c;t[0]===Symbol.for(`react.memo_cache_sentinel`)?(c=()=>s(!0),t[0]=c):c=t[0];let l=c,u;return t[1]!==r||t[2]!==a||t[3]!==o||t[4]!==i?(u=a||o?(0,W.jsx)(j.WithFallback,{onMount:l,fallback:r,recoveryEnabled:i&&a}):(0,W.jsx)(z,{}),t[1]=r,t[2]=a,t[3]=o,t[4]=i,t[5]=u):u=t[5],u}',
-    'function ht(e){',
-    'let wtId=n(`activeWorktreeId`),openFiles=n(`openFiles`)||[],activeFileId=n(`activeFileId`),byWt=n(`activeFileIdByWorktree`)||{},rsOpen=n(`rightSidebarOpen`),fsMap=n(`fileSearchStateByWorktree`)||{};',
+    renamedOrig,
+    `function ${fnName}(${propName}){`,
+    `let wtId=${selectorHook}(\`activeWorktreeId\`),openFiles=${selectorHook}(\`openFiles\`)||[],activeFileId=${selectorHook}(\`activeFileId\`),byWt=${selectorHook}(\`activeFileIdByWorktree\`)||{},rsOpen=${selectorHook}(\`rightSidebarOpen\`),fsMap=${selectorHook}(\`fileSearchStateByWorktree\`)||{};`,
     'let searchReq=wtId&&fsMap[wtId]?.active?(fsMap[wtId].focusRequestId??fsMap[wtId].searchRevision??1):0;',
-    'let [mode,setMode]=(0,U.useState)(()=>(wtId&&globalThis.__orcaSidebarFileView?.[wtId])||`tree`);',
-    '(0,U.useEffect)(()=>{setMode((wtId&&globalThis.__orcaSidebarFileView?.[wtId])||`tree`)},[wtId]);',
-    '(0,U.useEffect)(()=>{if(searchReq){if(wtId){globalThis.__orcaSidebarFileView=globalThis.__orcaSidebarFileView||{};globalThis.__orcaSidebarFileView[wtId]=`tree`}setMode(`tree`)}},[searchReq,wtId]);',
-    '(0,U.useEffect)(()=>{let onOpen=ev=>{let d=ev?.detail;if(!d?.worktreeId||!wtId||d.worktreeId===wtId){setMode(`file`)}};globalThis.addEventListener(`orca-sidebar-file-open`,onOpen);return()=>globalThis.removeEventListener(`orca-sidebar-file-open`,onOpen)},[wtId]);',
+    `let [mode,setMode]=${reactId}.useState(()=>(wtId&&globalThis.__orcaSidebarFileView?.[wtId])||\`tree\`);`,
+    `${reactId}.useEffect(()=>{setMode((wtId&&globalThis.__orcaSidebarFileView?.[wtId])||\`tree\`)},[wtId]);`,
+    `${reactId}.useEffect(()=>{if(searchReq){if(wtId){globalThis.__orcaSidebarFileView=globalThis.__orcaSidebarFileView||{};globalThis.__orcaSidebarFileView[wtId]=\`tree\`}setMode(\`tree\`)}},[searchReq,wtId]);`,
+    `${reactId}.useEffect(()=>{let onOpen=ev=>{let d=ev?.detail;if(!d?.worktreeId||!wtId||d.worktreeId===wtId){setMode(\`file\`)}};globalThis.addEventListener(\`orca-sidebar-file-open\`,onOpen);return()=>globalThis.removeEventListener(\`orca-sidebar-file-open\`,onOpen)},[wtId]);`,
     'let prefId=(wtId&&byWt[wtId])||activeFileId||null;',
-    'let wsFiles=(0,U.useMemo)(()=>{let list=openFiles.filter(f=>!_SideSp.has(f.mode)&&(!wtId||f.worktreeId===wtId));if(prefId&&!list.some(f=>f.id===prefId)){let ext=openFiles.find(f=>f.id===prefId&&!_SideSp.has(f.mode));if(ext)list.push(ext)}return list},[openFiles,wtId,prefId]);',
+    `let wsFiles=${reactId}.useMemo(()=>{let list=openFiles.filter(f=>!_SideSp.has(f.mode)&&(!wtId||f.worktreeId===wtId));if(prefId&&!list.some(f=>f.id===prefId)){let ext=openFiles.find(f=>f.id===prefId&&!_SideSp.has(f.mode));if(ext)list.push(ext)}return list},[openFiles,wtId,prefId]);`,
     'let curFile=(prefId&&wsFiles.find(f=>f.id===prefId))||wsFiles[wsFiles.length-1]||null;',
     'let showFile=mode===`file`&&!!curFile;',
-    'if(wsFiles.length===0)return(0,W.jsx)(_OrigHt,{...e});',
+    `if(wsFiles.length===0)return ${jsxId}.jsx(_OrigExplorer,{...${propName}});`,
     'let goTree=()=>{if(wtId){globalThis.__orcaSidebarFileView=globalThis.__orcaSidebarFileView||{};globalThis.__orcaSidebarFileView[wtId]=`tree`}setMode(`tree`)};',
-    'let pickFile=f=>{if(wtId){globalThis.__orcaSidebarFileView=globalThis.__orcaSidebarFileView||{};globalThis.__orcaSidebarFileView[wtId]=`file`}T.setState(st=>({activeFileId:f.id,activeFileIdByWorktree:wtId?{...st.activeFileIdByWorktree,[wtId]:f.id}:st.activeFileIdByWorktree}));setMode(`file`)};',
-    'let closeOne=f=>{let st=T.getState(),pt=st.activeTabType,ptw=st.activeTabTypeByWorktree;st.closeFile?.(f.id);let nst=T.getState();if(nst.activeTabType!==pt||nst.activeTabTypeByWorktree!==ptw)T.setState({activeTabType:pt,activeTabTypeByWorktree:ptw})};',
-    'let folderSvg=(0,W.jsx)(`svg`,{width:13,height:13,viewBox:`0 0 24 24`,fill:`none`,stroke:`currentColor`,strokeWidth:2,strokeLinecap:`round`,strokeLinejoin:`round`,children:(0,W.jsx)(`path`,{d:`M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z`})});',
-    'return(0,W.jsxs)(`div`,{className:`flex flex-col flex-1 min-h-0 overflow-hidden`,children:[',
-    '(0,W.jsxs)(`div`,{className:`flex items-center gap-0.5 border-b border-sidebar-border px-1.5 h-8 min-h-[32px] shrink-0 overflow-x-auto bg-app-canvas`,children:[',
-    '(0,W.jsx)(`button`,{type:`button`,title:`Explore files`,onClick:goTree,className:`flex items-center justify-center h-6 w-6 shrink-0 rounded transition-colors `+(showFile?`text-muted-foreground hover:text-foreground hover:bg-muted/60`:`bg-muted text-foreground`),children:folderSvg}),',
-    '(0,W.jsx)(`div`,{className:`w-px h-4 bg-sidebar-border mx-0.5 shrink-0`}),',
-    'wsFiles.map(f=>{let act=showFile&&curFile?.id===f.id;return(0,W.jsxs)(`div`,{role:`button`,tabIndex:0,title:f.relativePath||f.filePath||f.id,onClick:()=>pickFile(f),onAuxClick:ev=>{if(ev.button===1){ev.preventDefault();closeOne(f)}},onKeyDown:ev=>{if(ev.key===`Enter`||ev.key===` `){ev.preventDefault();pickFile(f)}},className:`group flex items-center gap-1 h-6 max-w-[160px] px-2 rounded text-[11px] shrink-0 cursor-pointer select-none transition-colors `+(act?`bg-muted text-foreground font-medium`:`text-muted-foreground hover:text-foreground hover:bg-muted/50`),children:[',
-    '(0,W.jsx)(`span`,{className:`truncate`,children:_fileBase(f)}),',
-    'f.isDirty?(0,W.jsx)(`span`,{className:`w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0`,title:`Unsaved changes`}):null,',
-    '(0,W.jsx)(`button`,{type:`button`,title:`Close file`,onClick:ev=>{ev.stopPropagation();closeOne(f)},className:`ml-0.5 flex items-center justify-center w-4 h-4 rounded hover:bg-foreground/15 text-muted-foreground hover:text-foreground shrink-0 leading-none`,children:`×`})',
+    `let pickFile=f=>{if(wtId){globalThis.__orcaSidebarFileView=globalThis.__orcaSidebarFileView||{};globalThis.__orcaSidebarFileView[wtId]=\`file\`}${storeId}.setState(st=>({activeFileId:f.id,activeFileIdByWorktree:wtId?{...st.activeFileIdByWorktree,[wtId]:f.id}:st.activeFileIdByWorktree}));setMode(\`file\`)};`,
+    `let closeOne=f=>{let st=${storeId}.getState(),pt=st.activeTabType,ptw=st.activeTabTypeByWorktree;st.closeFile?.(f.id);let nst=${storeId}.getState();if(nst.activeTabType!==pt||nst.activeTabTypeByWorktree!==ptw)${storeId}.setState({activeTabType:pt,activeTabTypeByWorktree:ptw})};`,
+    `let folderSvg=${jsxId}.jsx(\`svg\`,{width:13,height:13,viewBox:\`0 0 24 24\`,fill:\`none\`,stroke:\`currentColor\`,strokeWidth:2,strokeLinecap:\`round\`,strokeLinejoin:\`round\`,children:${jsxId}.jsx(\`path\`,{d:\`M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z\`})});`,
+    `return ${jsxId}.jsxs(\`div\`,{className:\`flex flex-col flex-1 min-h-0 overflow-hidden\`,children:[`,
+    `${jsxId}.jsxs(\`div\`,{className:\`flex items-center gap-0.5 border-b border-sidebar-border px-1.5 h-8 min-h-[32px] shrink-0 overflow-x-auto bg-app-canvas\`,children:[`,
+    `${jsxId}.jsx(\`button\`,{type:\`button\`,title:\`Explore files\`,onClick:goTree,className:\`flex items-center justify-center h-6 w-6 shrink-0 rounded transition-colors \`+(showFile?\`text-muted-foreground hover:text-foreground hover:bg-muted/60\`:\`bg-muted text-foreground\`),children:folderSvg}),`,
+    `${jsxId}.jsx(\`div\`,{className:\`w-px h-4 bg-sidebar-border mx-0.5 shrink-0\`}),`,
+    `wsFiles.map(f=>{let act=showFile&&curFile?.id===f.id;return ${jsxId}.jsxs(\`div\`,{role:\`button\`,tabIndex:0,title:f.relativePath||f.filePath||f.id,onClick:()=>pickFile(f),onAuxClick:ev=>{if(ev.button===1){ev.preventDefault();closeOne(f)}},onKeyDown:ev=>{if(ev.key===\`Enter\`||ev.key===\` \`){ev.preventDefault();pickFile(f)}},className:\`group flex items-center gap-1 h-6 max-w-[160px] px-2 rounded text-[11px] shrink-0 cursor-pointer select-none transition-colors \`+(act?\`bg-muted text-foreground font-medium\`:\`text-muted-foreground hover:text-foreground hover:bg-muted/50\`),children:[`,
+    `${jsxId}.jsx(\`span\`,{className:\`truncate\`,children:_fileBase(f)}),`,
+    `f.isDirty?${jsxId}.jsx(\`span\`,{className:\`w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0\`,title:\`Unsaved changes\`}):null,`,
+    `${jsxId}.jsx(\`button\`,{type:\`button\`,title:\`Close file\`,onClick:ev=>{ev.stopPropagation();closeOne(f)},className:\`ml-0.5 flex items-center justify-center w-4 h-4 rounded hover:bg-foreground/15 text-muted-foreground hover:text-foreground shrink-0 leading-none\`,children:\`×\`})`,
     ']},f.id)})',
     ']}),',
-    '(0,W.jsx)(`div`,{className:showFile?`hidden`:`flex flex-col flex-1 min-h-0 overflow-hidden`,children:(0,W.jsx)(_OrigHt,{...e})}),',
-    'showFile&&curFile?(0,W.jsx)(`div`,{className:`flex flex-col flex-1 min-h-0 overflow-hidden`,children:(0,W.jsx)(U.Suspense,{fallback:(0,W.jsx)(`div`,{className:`flex flex-1 items-center justify-center text-xs text-muted-foreground`,children:`Loading file…`}),children:(0,W.jsx)(_SideEd,{activeFileId:curFile.id,activeViewStateId:curFile.id,isVisible:!!rsOpen,isCmdSaveOwner:!!rsOpen,markdownAnnotationsEnabled:!0},curFile.id)})}):null',
+    `${jsxId}.jsx(\`div\`,{className:showFile?\`hidden\`:\`flex flex-col flex-1 min-h-0 overflow-hidden\`,children:${jsxId}.jsx(_OrigExplorer,{...${propName}})}),`,
+    `showFile&&curFile?${jsxId}.jsx(\`div\`,{className:\`flex flex-col flex-1 min-h-0 overflow-hidden\`,children:${jsxId}.jsx(${reactId}.Suspense,{fallback:${jsxId}.jsx(\`div\`,{className:\`flex flex-1 items-center justify-center text-xs text-muted-foreground\`,children:\`Loading file…\`}),children:${jsxId}.jsx(_SideEd,{activeFileId:curFile.id,activeViewStateId:curFile.id,isVisible:!!rsOpen,isCmdSaveOwner:!!rsOpen,markdownAnnotationsEnabled:!0},curFile.id)})}):null`,
     ']})}',
   ].join('')
 }
@@ -157,19 +171,133 @@ export function resolveBackupDir(options = {}) {
   return path.join(dataDir, 'plugin-backups', 'visor-lateral')
 }
 
-function countOccurrences(src, needle) {
-  return src.split(needle).length - 1
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function replaceOnce(src, target, replacement, label) {
-  const count = countOccurrences(src, target)
-  if (count !== 1) {
+function findAllMatches(src, re) {
+  const flags = re.flags.includes('g') ? re.flags : `${re.flags}g`
+  const clone = new RegExp(re.source, flags)
+  const matches = []
+  let m
+  while ((m = clone.exec(src)) !== null) {
+    matches.push(m)
+    if (m[0].length === 0) clone.lastIndex += 1
+  }
+  return matches
+}
+
+function matchExactlyOne(src, re, label) {
+  const matches = findAllMatches(src, re)
+  if (matches.length !== 1) {
     throw new PatcherError(
       'unsupported_bundle',
-      `[${label}] Expected exactly 1 match but found ${count}. Aborting without modifying Orca.`,
+      `[${label}] Expected exactly 1 match but found ${matches.length}. Aborting without modifying Orca.`,
     )
   }
-  return src.replace(target, replacement)
+  return matches[0]
+}
+
+function replaceRange(src, start, end, replacement) {
+  return src.slice(0, start) + replacement + src.slice(end)
+}
+
+function extractBalancedFunction(src, startIndex) {
+  const openBrace = src.indexOf('{', startIndex)
+  if (openBrace === -1) return null
+
+  let depth = 0
+  let quote = null
+  const templateBraceStack = []
+
+  for (let i = openBrace; i < src.length; i += 1) {
+    const ch = src[i]
+    const next = src[i + 1]
+
+    if (quote) {
+      if (ch === '\\') {
+        i += 1
+        continue
+      }
+      if (quote === '`' && ch === '$' && next === '{') {
+        templateBraceStack.push(depth)
+        depth += 1
+        quote = null
+        i += 1
+        continue
+      }
+      if (ch === quote) {
+        quote = null
+      }
+      continue
+    }
+
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch
+      continue
+    }
+
+    if (ch === '{') {
+      depth += 1
+    } else if (ch === '}') {
+      depth -= 1
+      if (
+        templateBraceStack.length > 0 &&
+        depth === templateBraceStack[templateBraceStack.length - 1]
+      ) {
+        templateBraceStack.pop()
+        quote = '`'
+        continue
+      }
+      if (depth === 0) {
+        return {
+          start: startIndex,
+          end: i + 1,
+          source: src.slice(startIndex, i + 1),
+        }
+      }
+    }
+  }
+  return null
+}
+
+function detectNativeIntegrationInSource(src) {
+  if (!src || src.includes(MARKER)) return null
+  for (const { label, re } of NATIVE_SOURCE_PATTERNS) {
+    if (re.test(src)) return label
+  }
+  return null
+}
+
+function detectNativeIntegrationInAssetsDir(assetsDir) {
+  if (!existsSync(assetsDir)) return null
+  const entries = readdirSync(assetsDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => entry.name)
+
+  const matchedFile = entries.find((name) => NATIVE_ASSET_FILE_RE.test(name))
+  if (matchedFile) {
+    return { source: 'asset', marker: matchedFile }
+  }
+  return null
+}
+
+function resolveSidebarStoreId(src) {
+  const callMatches = findAllMatches(src, SIDEBAR_STORE_CALL_RE)
+  if (callMatches.length === 1) return callMatches[0][1]
+
+  const methodMatches = findAllMatches(src, SIDEBAR_STORE_METHOD_RE)
+  const uniqueIds = [...new Set(methodMatches.map((m) => m[1]))]
+  if (uniqueIds.length === 1) return uniqueIds[0]
+
+  if (src.includes(LEGACY_SIDEBAR_STORE_TARGET) && /\bT\b/.test(src)) {
+    return 'T'
+  }
+
+  throw new PatcherError(
+    'unsupported_bundle',
+    '[RightSidebar:store] Could not uniquely identify the Orca store binding. Aborting without modifying Orca.',
+  )
 }
 
 function atomicWrite(filePath, content) {
@@ -274,7 +402,11 @@ export function findBundleFiles(assetsDir) {
   const matchedClients = []
   for (const name of clientCandidates) {
     const src = readFileSync(path.join(assetsDir, name), 'utf8')
-    if (src.includes(MARKER) || countOccurrences(src, CLIENT_TARGETS[0].target) === 1) {
+    if (
+      src.includes(MARKER) ||
+      detectNativeIntegrationInSource(src) !== null ||
+      findAllMatches(src, CLIENT_OPEN_TAB_RE).length === 1
+    ) {
       matchedClients.push(name)
     }
   }
@@ -282,7 +414,11 @@ export function findBundleFiles(assetsDir) {
   const matchedSidebars = []
   for (const name of sidebarCandidates) {
     const src = readFileSync(path.join(assetsDir, name), 'utf8')
-    if (src.includes(MARKER) || countOccurrences(src, SIDEBAR_TARGET) === 1) {
+    if (
+      src.includes(MARKER) ||
+      detectNativeIntegrationInSource(src) !== null ||
+      findAllMatches(src, SIDEBAR_EXPLORER_HEADER_RE).length === 1
+    ) {
       matchedSidebars.push(name)
     }
   }
@@ -329,10 +465,56 @@ export function patchClientSource(src) {
   if (src.includes(MARKER)) {
     throw new PatcherError('already_patched', 'Client bundle already contains the sidebar file viewer marker.')
   }
-  let out = src
-  for (const step of CLIENT_TARGETS) {
-    out = replaceOnce(out, step.target, step.replacement, step.label)
+  const nativeMarker = detectNativeIntegrationInSource(src)
+  if (nativeMarker) {
+    throw new PatcherError(
+      'already_integrated',
+      `Client bundle already appears to include native sidebar file viewer integration (${nativeMarker}).`,
+    )
   }
+
+  const modeMatch = matchExactlyOne(src, CLIENT_MODE_NORMALIZER_RE, 'client:modeNormalizer')
+  const modeFn = modeMatch[1]
+
+  const openMatch = matchExactlyOne(src, CLIENT_OPEN_TAB_RE, 'client:openTab')
+  const [openTarget, , pStore, pFileId, pWtId, , pType, , , pFocus] = openMatch
+  const openReplacement =
+    openTarget +
+    MARKER +
+    `if(${pType}===\`editor\`||${pType}===\`diff\`){` +
+    `if(${pFocus}!==\`none\`){` +
+    'try{' +
+    'globalThis.__orcaSidebarFileView=globalThis.__orcaSidebarFileView||{};' +
+    `globalThis.__orcaSidebarFileView[${pWtId}]=\`file\`;` +
+    `globalThis.dispatchEvent(new CustomEvent(\`orca-sidebar-file-open\`,{detail:{worktreeId:${pWtId},fileId:${pFileId}}}))` +
+    '}catch{}' +
+    `${pStore}.setRightSidebarOpen?.(!0);` +
+    `${pStore}.setRightSidebarTab?.(\`explorer\`)` +
+    '}' +
+    `return ${pFileId}}`
+
+  const placementMatch = matchExactlyOne(src, CLIENT_PLACEMENT_RE, 'client:placement')
+  const [, resVar, intentVar, placementFn, stateVar, wtVar, fileIdVar, fileObjVar, refObjVar] =
+    placementMatch
+  const placementReplacement =
+    `${resVar}=(${modeFn}(${fileObjVar}.mode)===\`editor\`||${modeFn}(${fileObjVar}.mode)===\`diff\`)?null:${intentVar}&&${placementFn}(${stateVar},${wtVar},${intentVar},${fileIdVar},${fileObjVar}.mode);` +
+    `if(${resVar}?.kind===\`refused\`)return ${refObjVar}.refused=!0,${stateVar};`
+
+  const activateMatch = matchExactlyOne(src, CLIENT_ACTIVATE_FILE_RE, 'client:activateFile')
+  const [, actFn, aState, aWtId, aFileId, aHelper] = activateMatch
+  const activateReplacement =
+    `function ${actFn}(${aState},${aWtId},${aFileId}){return{...${aHelper}(${aState},${aWtId})?{activeFileId:${aFileId}}:{},activeFileIdByWorktree:{...${aState}.activeFileIdByWorktree,[${aWtId}]:${aFileId}}}}`
+
+  let out = src
+  out = replaceRange(out, openMatch.index, openMatch.index + openMatch[0].length, openReplacement)
+
+  // Re-locate subsequent anchors after shifting offsets.
+  const p2 = matchExactlyOne(out, CLIENT_PLACEMENT_RE, 'client:placement')
+  out = replaceRange(out, p2.index, p2.index + p2[0].length, placementReplacement)
+
+  const a2 = matchExactlyOne(out, CLIENT_ACTIVATE_FILE_RE, 'client:activateFile')
+  out = replaceRange(out, a2.index, a2.index + a2[0].length, activateReplacement)
+
   return out
 }
 
@@ -340,10 +522,47 @@ export function patchSidebarSource(src, editorPanelFile) {
   if (src.includes(MARKER)) {
     throw new PatcherError('already_patched', 'RightSidebar bundle already contains the sidebar file viewer marker.')
   }
+  const nativeMarker = detectNativeIntegrationInSource(src)
+  if (nativeMarker) {
+    throw new PatcherError(
+      'already_integrated',
+      `RightSidebar bundle already appears to include native sidebar file viewer integration (${nativeMarker}).`,
+    )
+  }
   if (!editorPanelFile || !EDITOR_FILE_RE.test(editorPanelFile)) {
     throw new PatcherError('invalid_editor_file', `Invalid EditorPanel bundle name: ${editorPanelFile}`)
   }
-  return replaceOnce(src, SIDEBAR_TARGET, buildSidebarReplacement(editorPanelFile), 'RightSidebar:ht')
+
+  const headerMatch = matchExactlyOne(src, SIDEBAR_EXPLORER_HEADER_RE, 'RightSidebar:explorer')
+  const [, fnName, propName, wtVar, selectorHook, reactId] = headerMatch
+  const block = extractBalancedFunction(src, headerMatch.index)
+  if (!block) {
+    throw new PatcherError(
+      'unsupported_bundle',
+      `[RightSidebar:explorer] Could not extract balanced body for function ${fnName}.`,
+    )
+  }
+
+  const jsxRe = new RegExp(
+    `(?:\\(0,)?([A-Za-z0-9_$]+)\\.jsx\\)?\\([A-Za-z0-9_$]+\\.WithFallback,\\{onMount:[A-Za-z0-9_$]+,fallback:[A-Za-z0-9_$]+,recoveryEnabled:[A-Za-z0-9_$]+&&${escapeRegExp(wtVar)}\\}`,
+    'g',
+  )
+  const jsxMatch = matchExactlyOne(block.source, jsxRe, 'RightSidebar:jsx')
+  const jsxId = jsxMatch[1]
+  const storeId = resolveSidebarStoreId(src)
+
+  const replacement = buildSidebarReplacement({
+    fnName,
+    propName,
+    selectorHook,
+    reactId,
+    jsxId,
+    storeId,
+    origFnSource: block.source,
+    editorPanelFile,
+  })
+
+  return replaceRange(src, block.start, block.end, replacement)
 }
 
 export function inspectStatus(options = {}) {
@@ -360,6 +579,18 @@ export function inspectStatus(options = {}) {
       hasBackup,
       files: null,
       message: `Orca renderer assets directory not found: ${assetsDir}`,
+    }
+  }
+
+  const nativeAsset = detectNativeIntegrationInAssetsDir(assetsDir)
+  if (nativeAsset) {
+    return {
+      state: 'already_integrated',
+      assetsDir,
+      backupDir,
+      hasBackup,
+      files: null,
+      message: `Native sidebar file viewer integration detected (${nativeAsset.marker}). No patch needed.`,
     }
   }
 
@@ -404,12 +635,28 @@ export function inspectStatus(options = {}) {
     }
   }
 
+  const nativeClient = detectNativeIntegrationInSource(clientSrc)
+  const nativeSidebar = detectNativeIntegrationInSource(sidebarSrc)
+  if (nativeClient || nativeSidebar) {
+    const where = nativeSidebar
+      ? `${files.sidebar} (${nativeSidebar})`
+      : `${files.client} (${nativeClient})`
+    return {
+      state: 'already_integrated',
+      assetsDir,
+      backupDir,
+      hasBackup,
+      files,
+      message: `Native sidebar file viewer integration detected in ${where}. No patch needed.`,
+    }
+  }
+
   try {
     patchClientSource(clientSrc)
     patchSidebarSource(sidebarSrc, files.editorPanel)
   } catch (error) {
     return {
-      state: 'incompatible',
+      state: error.code === 'already_integrated' ? 'already_integrated' : 'incompatible',
       assetsDir,
       backupDir,
       hasBackup,
@@ -444,6 +691,18 @@ export function applyPatch(options = {}) {
       backupDir,
       files: status.files,
       message: `Already patched (${status.files.client}, ${status.files.sidebar}).`,
+    }
+  }
+  if (status.state === 'already_integrated') {
+    return {
+      ok: true,
+      changed: false,
+      state: 'already_integrated',
+      needsReload: false,
+      assetsDir,
+      backupDir,
+      files: status.files,
+      message: status.message,
     }
   }
   if (status.state === 'missing-assets') {

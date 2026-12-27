@@ -11,12 +11,18 @@ When applied, the patch updates two unpacked renderer bundles inside Orca's `res
 - `client-*.js` — redirects `editor` and `diff` file opens to the right sidebar without creating a center split or switching `activeTabType`.
 - `RightSidebar-*.js` — adds a minimal file tab strip inside the right sidebar (with folder toggle back to the file tree, dirty dot, and close button) and lazy-loads the dynamically discovered `EditorPanel-*.js` bundle.
 
-No bundle hashes are hardcoded. The patcher finds `client-*.js`, `RightSidebar-*.js`, and `EditorPanel-*.js` by pattern and verifies that every target snippet appears **exactly once** before touching disk.
+No bundle hashes or minified identifiers are hardcoded. The patcher finds `client-*.js`, `RightSidebar-*.js`, and `EditorPanel-*.js` by pattern, dynamically resolves minified bindings (supporting both `<1.4.320` Rollup and `1.4.320+` Rolldown bundles), and verifies that every target snippet appears **exactly once** before touching disk.
+
+## Verified compatibility
+
+- **Orca `v1.4.320` official release** (`Orca-1.4.320-arm64-mac.zip`, unpacked renderer assets `client-B2ZPUi_E.js`, `RightSidebar-DTD-2S7D.js`, `EditorPanel-BHEGhENi.js`): verified `apply`, ESM syntax checks, `status`, idempotent second `apply`, exact SHA-256 `revert`, negative `unsupported_bundle` test, and `already_integrated` detection.
+- **Native integration guard (`already_integrated`):** If a future Orca build ships a native sidebar file viewer (`SidebarFileViewer`, `sidebar-file-view`, or `showFile` in `client-*.js` / `RightSidebar-*.js` without this plugin's marker), patching is skipped cleanly with state `already_integrated` so it never double-patches.
 
 ## Safety guarantees
 
 - **Disabled by default:** `enabled` defaults to `false`. Nothing runs automatically on install.
-- **Exact-match lock:** If your Orca build uses different minified identifiers or missing targets, the patcher aborts immediately with `unsupported_bundle` and leaves all files untouched.
+- **Native-integration detection:** Detects already-integrated sidebar file viewer builds and reports `already_integrated` without modifying disk or creating backups.
+- **Exact-match lock:** If your Orca build uses different structures or missing targets, the patcher aborts immediately with `unsupported_bundle` and leaves all files untouched.
 - **SHA-256 verified backups:** Original bundles are copied with a `manifest.json` containing SHA-256 hashes before patching.
 - **Atomic writes & rollback:** Patched bundles are validated for ESM syntax in memory, written via temp files with hash verification, and rolled back if the second write fails.
 - **Version-safe revert:** Reverting refuses to overwrite newer bundle filenames or unrecognized hashes if Orca has updated in the meantime.
@@ -61,6 +67,8 @@ MIT — Copyright (c) 2026 gomez5757.
 Plugin v2 **experimental y opcional** para Orca que, solo cuando lo activas a mano (`enabled: true` o con el comando **Apply patch**), hace que los archivos y diffs se abran en la barra lateral derecha en lugar de dividir el centro.
 
 - **Por defecto no toca nada** (`enabled: false`).
-- Detecta `client-*.js`, `RightSidebar-*.js` y `EditorPanel-*.js` sin hashes fijos y se bloquea automáticamente si no coinciden exactamente las líneas esperadas.
+- Detecta `client-*.js`, `RightSidebar-*.js` y `EditorPanel-*.js` sin hashes fijos ni identificadores minificados fijos (compatible con `<1.4.320` y verificado contra el release oficial de Orca `v1.4.320`).
+- Detecta builds con visor lateral ya integrado de forma nativa (`already_integrated`) y no toca nada ni hace doble parche.
+- Se bloquea automáticamente con `unsupported_bundle` si no coinciden exactamente las estructuras esperadas.
 - Guarda copia de seguridad con SHA-256 antes de escribir, usa escritura atómica y revierte con **Revert to original** (o desactivando el ajuste). Tras aplicar o revertir, recarga con `Ctrl+R` / `Cmd+R`.
 - Al actualizar Orca, el parche se pierde y el plugin no pisa la versión nueva con copias antiguas si cambian los hashes o el código.
