@@ -1,3 +1,4 @@
+import { restoreFiles } from './restore.mjs'
 // Experimental patcher that reroutes editor/diff file opens into Orca's right sidebar.
 // Detects renderer bundle filenames and minified bindings dynamically across builds
 // (including <1.4.320 Rollup and 1.4.320+ Rolldown), detects native sidebar file viewer
@@ -849,12 +850,10 @@ export function revertPatch(options = {}) {
 
   const clientMatchesBackup =
     clientAlreadyOriginal ||
-    currentClientHash === manifest.files.client.patchedSha256 ||
-    currentClientBuf.toString('utf8').includes(MARKER)
+    currentClientHash === manifest.files.client.patchedSha256
   const sidebarMatchesBackup =
     sidebarAlreadyOriginal ||
-    currentSidebarHash === manifest.files.sidebar.patchedSha256 ||
-    currentSidebarBuf.toString('utf8').includes(MARKER)
+    currentSidebarHash === manifest.files.sidebar.patchedSha256
 
   if (!clientMatchesBackup || !sidebarMatchesBackup) {
     throw new PatcherError(
@@ -863,17 +862,10 @@ export function revertPatch(options = {}) {
     )
   }
 
-  atomicWrite(clientPath, clientBuf)
-  atomicWrite(sidebarPath, sidebarBuf)
-
-  const restoredClientHash = sha256(readFileSync(clientPath))
-  const restoredSidebarHash = sha256(readFileSync(sidebarPath))
-  if (
-    restoredClientHash !== manifest.files.client.originalSha256 ||
-    restoredSidebarHash !== manifest.files.sidebar.originalSha256
-  ) {
-    throw new PatcherError('restore_verify_failed', 'Restored file SHA-256 verification failed.')
-  }
+  restoreFiles([
+    { file: clientPath, before: currentClientBuf, after: clientBuf },
+    { file: sidebarPath, before: currentSidebarBuf, after: sidebarBuf },
+  ])
 
   return {
     ok: true,
